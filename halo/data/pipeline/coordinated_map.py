@@ -27,7 +27,13 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import (
+    dataset_total_size,
+    is_valid_example,
+    report_rejected_rows,
+    supports_arrow_validity,
+    valid_example_mask,
+)
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -259,6 +265,43 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
+def _with_format_of(dataset: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
+    """``dataset`` in the format ``source`` returns rows in, split by split."""
+    if isinstance(source, DatasetDict):
+        return DatasetDict({split: _with_format_of(dataset[split], rows) for split, rows in source.items()})
+    source_format = source.format
+    return dataset.with_format(
+        source_format["type"],
+        columns=source_format["columns"],
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )
+
+
+def coordinated_filter_rejected(
+    dataset: Dataset | DatasetDict,
+    filter_field: str = "input_ids",
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows, in the input's format. Integer-list
+    columns, which every tokenizing map writes, are judged a batch at a time on their Arrow buffers: the row
+    predicate would build each row's token lists in Python only to test them."""
+    splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
+    if not all(supports_arrow_validity(split.features.arrow_schema, filter_field) for split in splits):
+        return coordinated_filter(
+            dataset, functools.partial(is_valid_example, filter_field=filter_field), desc=desc, num_proc=num_proc
+        )
+    kept = coordinated_filter(
+        dataset.with_format("arrow"),
+        functools.partial(valid_example_mask, filter_field=filter_field),
+        desc=desc,
+        num_proc=num_proc,
+        batched=True,
+    )
+    return _with_format_of(kept, dataset)
+
+
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
     """``(result, failure)``, any ``BaseException`` recorded: a rank-local raise would strand the peers in the join
     that follows, which raises it on every rank."""
@@ -412,11 +455,8 @@ def coordinated_map_and_filter(
         cache_key_extras=cache_key_extras,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
+    filtered = coordinated_filter_rejected(
+        processed, filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
     )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")

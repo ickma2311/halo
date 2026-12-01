@@ -1,8 +1,12 @@
-"""The rows a row map emits for a dropped row, the predicate dropping them, and the report of what a filter dropped."""
+"""The rows a row map emits for a dropped row, the predicate dropping them, per row or per Arrow batch, and the
+report of what a filter dropped."""
 
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.runtime.ranks import is_local_main_process
@@ -61,6 +65,46 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _is_integer_list(data_type: pa.DataType) -> bool:
+    return (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)) and pa.types.is_integer(
+        data_type.value_type
+    )
+
+
+def supports_arrow_validity(schema: pa.Schema, filter_field: str = "input_ids") -> bool:
+    """Whether :func:`valid_example_mask` can judge rows of ``schema``: ``filter_field`` and an ``attention_mask``,
+    where present, are lists of integers, as every tokenizing map writes them."""
+    if filter_field not in schema.names or not _is_integer_list(schema.field(filter_field).type):
+        return False
+    return "attention_mask" not in schema.names or _is_integer_list(schema.field("attention_mask").type)
+
+
+def _has_values(lists: pa.Array) -> np.ndarray:
+    """Per row of a list array: not null and not empty."""
+    offsets = lists.offsets.to_numpy()
+    return (offsets[1:] > offsets[:-1]) & ~lists.is_null().to_numpy(zero_copy_only=False)
+
+
+def _has_nonzero_or_is_null(lists: pa.Array) -> np.ndarray:
+    """Per row of an integer list array: null, or holding a non-zero value. A null value counts as zero."""
+    offsets = lists.offsets.to_numpy()
+    values = lists.values.slice(offsets[0], offsets[-1] - offsets[0])
+    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
+    seen = np.concatenate(([0], np.cumsum(nonzero, dtype=np.int64)))
+    starts = offsets - offsets[0]
+    return (seen[starts[1:]] > seen[starts[:-1]]) | lists.is_null().to_numpy(zero_copy_only=False)
+
+
+def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
+    """:func:`is_valid_example` for every row of an Arrow batch whose schema :func:`supports_arrow_validity`, read
+    from the list offsets and values with no Python row built."""
+    valid = np.concatenate([_has_values(chunk) for chunk in batch.column(filter_field).chunks] or [np.zeros(0, bool)])
+    if "attention_mask" in batch.column_names:
+        masks = batch.column("attention_mask").chunks
+        valid &= np.concatenate([_has_nonzero_or_is_null(chunk) for chunk in masks] or [np.zeros(0, bool)])
+    return valid.tolist()
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:
