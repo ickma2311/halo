@@ -23,14 +23,14 @@ the same: the kit's `batch_digests` check passed on every repeat.
 
 ## Result
 
-2,822.6 to 4,107.1 input rows per second on the reference row `qwen3-4b-data-processing-cpu16`, a gain of 1.455, at
+3,661.1 to 4,708.5 input rows per second on the reference row `qwen3-4b-data-processing-cpu16`, a gain of 1.286, at
 3 repeats per side with one discarded warm-up launch per side. Conditions: CPU only, 16 map workers on 16 pinned
 CPUs of a node with one H100, a cold run of the whole 100,000-row FineWeb-Edu sample per launch, max_length 4,096, no seed (the
 row has none). One measured point:
 
-- whole sample: 2,822.6 to 4,107.1
+- whole sample: 3,661.1 to 4,708.5
 
-Measured with the reference kit on Modal, on the CPUs of a node with one H100; the kit pinned 16 CPUs. An earlier run of the same two commits on a CPU-only Modal node gave a gain of 1.374 on this row. In the reported run the base side's load stage was about 1.4 s slower than the head side's, and this change does not touch the load, so part of the reported gain is run-to-run variation. The same commits passed the inputs and batch_digests checks on the two CPU rows of each of the five other tokenizers, with gains from 1.24 to 1.49 on CPU-only Modal nodes. The tokenization category of this change is on the branch opt-hf-tokenization.
+Measured with the reference kit on Modal, on the CPUs of a node with one H100; the kit pinned 16 CPUs. Two earlier runs of the same code paths (head fff31c4, before two commits that change comments, one log line and one test) gave gains of 1.455 on another node with one H100 and 1.374 on a CPU-only node. This change does not touch the load stage, and the load differed between the two sides by 1.4 s in the 1.455 run, so the whole-bake gain moves with run-to-run variation of the load. All 6 pinned tokenizers take the offset-free path, and the change passed the inputs and batch_digests checks on the two CPU rows of each of the five other tokenizers, with gains from 1.24 to 1.49 on CPU-only Modal nodes. The tokenization category of this change is on the branch opt-hf-tokenization.
 
 ## How to reproduce
 
@@ -38,7 +38,7 @@ Measured with the reference kit on Modal, on the CPUs of a node with one H100; t
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
 
-It needs no GPU work; it was measured on a node with one H100 and takes about 3 minutes from an empty scratch root, the
+It needs no GPU work; it was measured on a node with one H100 and takes about 2 minutes (89 s measured) from an empty scratch root, the
 tokenizer download and the sample fetch included.
 
 ## What it builds on
@@ -48,7 +48,7 @@ depends on, and Halo's own probe set for tokenizer backends.
 
 ## Limits
 
-The offset-free encoder is used only for raw-text rows (mode: text) and only for Rust-backed tokenizer classes that transformers defines; chat rows, a gigatoken proxy and any tokenizer whose ids differ on the probe set keep the HF call. The Arrow filter applies when input_ids and attention_mask are integer lists; other column types keep the row predicate. Not measured: GPU training rows, chat-mode preparation, and hosts other than Modal. The change does not touch the active training loop.
+The offset-free encoder is used only for raw-text rows (mode: text) and only for Rust-backed tokenizer classes that transformers defines; chat rows, a gigatoken proxy and any tokenizer whose ids differ on the probe set keep the HF call. The Arrow filter applies when input_ids is an integer list and attention_mask is absent or an integer list; other column types keep the row predicate. One difference, for an inconsistent row: a row with empty input_ids and a non-zero mask is dropped under every dataset format, where the row predicate kept it under a numpy format. Slow (non-Rust) tokenizers keep the HF call. Not measured: GPU training rows, chat-mode and VLM preparation, the run-time callers of the filter, launches with more than one rank, and hosts other than Modal. The change does not touch the active training loop.
 
 ## Acknowledgment
 
