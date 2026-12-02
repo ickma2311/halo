@@ -1,5 +1,6 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
-encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids."""
+encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. Raw text
+under ``hf`` takes the Rust tokenizer's offset-free encoder where the same probe set shows identical ids."""
 
 from __future__ import annotations
 
@@ -115,6 +116,34 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                         f"{expected[:10]}... != {actual[:10]}... "
                         f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
                     )
+
+
+def offset_free_input_ids(tokenizer: PreTrainedTokenizer, text: str) -> list[int]:
+    """``tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]`` from the Rust tokenizer's batch
+    encoder that tracks no character offsets, after the setup the HF call makes before it encodes."""
+    backend = tokenizer.backend_tokenizer
+    if backend.truncation is not None:
+        backend.no_truncation()
+    if backend.padding is not None:
+        backend.no_padding()
+    if backend.encode_special_tokens != tokenizer.split_special_tokens:
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+    return backend.encode_batch_fast([text], add_special_tokens=False)[0].ids
+
+
+def supports_offset_free_encoding(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether :func:`offset_free_input_ids` may stand in for the HF call: a Rust-backed tokenizer of a class that
+    transformers defines, whose ids match the HF call's on the probe set. A gigatoken proxy keeps its own encoder."""
+    # type(), not isinstance(): the proxy spoofs __class__ to the wrapped type.
+    if type(tokenizer) is GigatokenTokenizerProxy or not type(tokenizer).__module__.startswith("transformers."):
+        return False
+    if not hasattr(getattr(tokenizer, "backend_tokenizer", None), "encode_batch_fast"):
+        return False
+    return all(
+        offset_free_input_ids(tokenizer, text)
+        == tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        for text in _equivalence_probes(tokenizer)
+    )
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:
