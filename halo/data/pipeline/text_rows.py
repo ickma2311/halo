@@ -166,7 +166,7 @@ def build_text_row_processor(
     """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
     rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
     keeps it, ``bfd`` drops it). The ids come from the offset-free encoder where it matches the HF call: a row keeps
-    only ids, and tracking the character offsets of every token is about a tenth of the encode."""
+    only ids, so the character offsets and the other fields of an HF encoding are work that it never reads."""
     eos_id = tokenizer.eos_token_id
     offset_free = supports_offset_free_encoding(tokenizer)
     if offset_free:
