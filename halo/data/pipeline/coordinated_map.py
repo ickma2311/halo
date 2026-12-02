@@ -286,8 +286,8 @@ def coordinated_filter_rejected(
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: :func:`coordinated_filter` dropping the rejection rows, in the input's format. Integer-list
     columns, which every tokenizing map writes, are judged a batch at a time on their Arrow buffers: the row
-    predicate would build each row's token lists in Python only to test them. That path runs in process, because
-    starting ``num_proc`` workers takes longer than the test itself."""
+    predicate would build each row's token lists in Python only to test them. That path runs in process: a few
+    array operations per batch need no workers."""
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
     if not all(supports_arrow_validity(split.features.arrow_schema, filter_field) for split in splits):
         return coordinated_filter(
