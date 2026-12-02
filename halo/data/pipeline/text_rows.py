@@ -1,6 +1,7 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -21,6 +22,8 @@ from halo.data.conversation import (
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.model_loading.tokenizer_backend import offset_free_input_ids, supports_offset_free_encoding
 from halo.models.introspection.context_window import is_bounded_length
+
+logger = logging.getLogger(__name__)
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -163,9 +166,13 @@ def build_text_row_processor(
     """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
     rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
     keeps it, ``bfd`` drops it). The ids come from the offset-free encoder where it matches the HF call: a row keeps
-    only ids, and tracking the character offsets of every token is about a seventh of the encode."""
+    only ids, so the character offsets and the other fields of an HF encoding are work that it never reads."""
     eos_id = tokenizer.eos_token_id
     offset_free = supports_offset_free_encoding(tokenizer)
+    if offset_free:
+        logger.info(
+            "Encoding raw text with the offset-free encoder (ids verified against %s).", tokenizer.name_or_path
+        )
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         text = row.get(text_field)

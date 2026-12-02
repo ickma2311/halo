@@ -5,7 +5,7 @@
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Features, List, Value
 
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.data.pipeline.coordinated_map import coordinated_filter_rejected, coordinated_map_and_filter
@@ -136,6 +136,20 @@ def test_valid_example_mask_matches_the_row_predicate(list_type):
         assert valid_example_mask(batch) == [is_valid_example(row) for row in batch.to_pylist()]
     unmasked = table.drop_columns("attention_mask")
     assert valid_example_mask(unmasked) == [is_valid_example(row) for row in unmasked.to_pylist()]
+
+
+def test_coordinated_filter_rejected_drops_empty_input_ids_under_any_format():
+    """Under a numpy format the row predicate keeps a row whose ``input_ids`` is empty and whose mask is non-zero,
+    because it tests an array, not a list. The batch path drops it, as the row predicate does on Python rows."""
+    rows = Dataset.from_dict(
+        {"input_ids": [[5, 6], []], "attention_mask": [[1, 1], [1]]},
+        features=Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))}),
+    )
+    for dataset_format in (None, "numpy"):
+        kept = coordinated_filter_rejected(
+            rows.with_format(dataset_format), desc=f"empty {dataset_format}", num_proc=1
+        )
+        assert kept.with_format(None)["input_ids"] == [[5, 6]]
 
 
 def test_supports_arrow_validity_only_for_integer_lists():
