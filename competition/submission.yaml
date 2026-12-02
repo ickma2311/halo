@@ -71,18 +71,18 @@ result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 3808340.5
-  value: 4716451.2
+  baseline: 4540387.3
+  value: 5985125.1
   seed: null
   conditions: 'reference row qwen3-4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base 37fee13fca39a47b7ee4d3b357ec468f66b514ff, gain 1.2385 (+23.85%): the geometric mean of the speedups of
+    per side, base 37fee13fca39a47b7ee4d3b357ec468f66b514ff, gain 1.3182 (+31.82%): the geometric mean of the speedups of
     the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
     inputs, batch_digests.'
   points:
   - label: whole sample
-    baseline: 3808340.5
-    value: 4716451.2
+    baseline: 4540387.3
+    value: 5985125.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -161,8 +161,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: ["competition/artifacts/qwen3-4b-tokenization-cpu16/result.json"]
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-fable-5-2"}
-notes: "Measured with the reference kit on Modal, on the CPUs of a node with one H100; the kit pinned 16 CPUs. An earlier run of the same two commits on a CPU-only Modal node gave a gain of 1.323 on this row. The same commits passed the inputs and batch_digests checks on the two CPU rows of each of the five other tokenizers, with gains from 1.24 to 1.49 on CPU-only Modal nodes. The data-processing category of this change is on the branch opt-hf-data-processing."
-limitations: "The offset-free encoder is used only for raw-text rows (mode: text) and only for Rust-backed tokenizer classes that transformers defines; chat rows, a gigatoken proxy and any tokenizer whose ids differ on the probe set keep the HF call. The Arrow filter applies when input_ids and attention_mask are integer lists; other column types keep the row predicate. Not measured: GPU training rows, chat-mode preparation, and hosts other than Modal. The change does not touch the active training loop."
+notes: "Measured with the reference kit on Modal, on the CPUs of a node with one H100; the kit pinned 16 CPUs. Two earlier runs of the same code paths (head fff31c4, before two commits that change comments, one log line and one test) gave gains of 1.238 on another node with one H100 and 1.323 on a CPU-only node. All 6 pinned tokenizers take the offset-free path, and the change passed the inputs and batch_digests checks on the two CPU rows of each of the five other tokenizers, with gains from 1.24 to 1.49 on CPU-only Modal nodes. The data-processing category of this change is on the branch opt-hf-data-processing."
+limitations: "The offset-free encoder is used only for raw-text rows (mode: text) and only for Rust-backed tokenizer classes that transformers defines; chat rows, a gigatoken proxy and any tokenizer whose ids differ on the probe set keep the HF call. The Arrow filter applies when input_ids is an integer list and attention_mask is absent or an integer list; other column types keep the row predicate. One difference, for an inconsistent row: a row with empty input_ids and a non-zero mask is dropped under every dataset format, where the row predicate kept it under a numpy format. Slow (non-Rust) tokenizers keep the HF call. Not measured: GPU training rows, chat-mode and VLM preparation, the run-time callers of the filter, launches with more than one rank, and hosts other than Modal. The change does not touch the active training loop."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
