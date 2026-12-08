@@ -2,6 +2,8 @@
 rebuilds the callable a pool task would carry."""
 
 import pickle
+import sys
+import types
 
 import pytest
 from multiprocess.reduction import ForkingPickler
@@ -52,13 +54,13 @@ def test_worker_copy_matches_the_pool_pickle():
 
 def test_tokenizer_goes_through_the_c_pickler(monkeypatch):
     calls = []
-    c_dumps = pickle.dumps
+    c_pickle = coordinated_map._c_pickle
 
-    def counting_dumps(obj, *args, **kwargs):
+    def counting_pickle(obj):
         calls.append(type(obj))
-        return c_dumps(obj, *args, **kwargs)
+        return c_pickle(obj)
 
-    monkeypatch.setattr(coordinated_map.pickle, "dumps", counting_dumps)
+    monkeypatch.setattr(coordinated_map, "_c_pickle", counting_pickle)
     wrapped = _PickledOnceCallable(_row_function(_tokenizer()), None, "key")
     first = wrapped.__reduce__()
     assert calls == [PreTrainedTokenizerFast]
@@ -81,6 +83,41 @@ def test_tokenizer_the_c_pickler_refuses_stays_with_the_pool_pickler():
     copy = ForkingPickler.loads(_payload(process_row))
     assert copy({"text": _TEXT}) == process_row({"text": _TEXT})
     assert _closure(copy)["tokenizer"].held_by_value("a") == "A"
+
+
+_MAIN_SOURCE = """
+class MainTokenizer(PreTrainedTokenizerFast):
+    pass
+
+
+def main_helper(text):
+    return text.upper()
+"""
+
+
+@pytest.mark.parametrize("held", ["class", "function"])
+def test_a_name_of_main_reaches_a_worker_with_another_main(monkeypatch, held):
+    """A tokenizer class or a function a script defines: the C pickler would write the name alone, which loads only
+    where ``__main__`` is that script."""
+    script = types.ModuleType("__main__")
+    script.PreTrainedTokenizerFast = PreTrainedTokenizerFast
+    exec(_MAIN_SOURCE, script.__dict__)
+    monkeypatch.setitem(sys.modules, "__main__", script)
+    tokenizer = _tokenizer()
+    if held == "class":
+        tokenizer = script.MainTokenizer(tokenizer_object=tokenizer.backend_tokenizer, unk_token="[UNK]")
+    else:
+        tokenizer.helper = script.main_helper
+    assert pickle.loads(pickle.dumps(tokenizer))("a b")["input_ids"] == [0, 1]
+    process_row = _row_function(tokenizer)
+    payload = _payload(process_row)
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
+    copy = ForkingPickler.loads(payload)
+    assert copy({"text": _TEXT}) == process_row({"text": _TEXT})
+    if held == "class":
+        assert type(_closure(copy)["tokenizer"]).__name__ == "MainTokenizer"
+    else:
+        assert _closure(copy)["tokenizer"].helper("a") == "A"
 
 
 def test_callable_without_a_tokenizer_keeps_the_pool_bytes():

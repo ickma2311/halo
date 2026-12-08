@@ -209,11 +209,15 @@ def _has_known_split(tokenizer: PreTrainedTokenizer) -> bool:
     but NFC, which composes across none of the cuts, that split, a byte-level step that adds no space and splits
     nothing, and BPE without dropout. An added token the normalizer could bring into being is refused."""
     backend = tokenizer.backend_tokenizer
-    if backend.normalizer is not None and json.loads(backend.normalizer.__getstate__()) != {"type": "NFC"}:
-        return False
     if backend.pre_tokenizer is None or not isinstance(backend.model, models.BPE) or backend.model.dropout:
         return False
-    split = json.loads(backend.pre_tokenizer.__getstate__())
+    try:
+        normalizer = None if backend.normalizer is None else json.loads(backend.normalizer.__getstate__())
+        split = json.loads(backend.pre_tokenizer.__getstate__())
+    except Exception:  # a normalizer or a pre-tokenizer written in Python has no state to read
+        return False
+    if normalizer not in (None, {"type": "NFC"}):
+        return False
     steps = split.get("pretokenizers") if split.get("type") == "Sequence" else None
     if not isinstance(steps, list) or len(steps) != 2:
         return False

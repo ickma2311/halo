@@ -149,6 +149,32 @@ def test_the_cache_is_refused_for_an_unknown_split(changes):
     assert build_chunk_cached_encoder(_bpe_tokenizer(**changes)) is None
 
 
+class _PythonStep:
+    """A normalizer and a pre-tokenizer written in Python: the Rust tokenizer cannot give the state of either."""
+
+    def normalize(self, normalized):
+        normalized.lowercase()
+
+    def pre_tokenize(self, pretokenized):
+        pretokenized.split(lambda index, piece: piece.split(" ", "removed"))
+
+
+@pytest.mark.parametrize("part", ["normalizer", "pre_tokenizer", "pre_tokenizer in a sequence"])
+def test_the_cache_is_refused_for_a_step_written_in_python(part):
+    backend = Tokenizer(BPE({"a": 0, "b": 1, "c": 2, "[UNK]": 3}, [], unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", eos_token="c")
+    if part == "normalizer":
+        tokenizer.backend_tokenizer.normalizer = normalizers.Normalizer.custom(_PythonStep())
+    else:
+        step = pre_tokenizers.PreTokenizer.custom(_PythonStep())
+        in_sequence = pre_tokenizers.Sequence([step, pre_tokenizers.Whitespace()])
+        tokenizer.backend_tokenizer.pre_tokenizer = step if part == "pre_tokenizer" else in_sequence
+    assert build_chunk_cached_encoder(tokenizer) is None
+    row = build_text_row_processor(tokenizer, max_length=8)({"text": "a b c b"})
+    assert list(row["input_ids"])[:4] == _hf_ids(tokenizer, "a b c b") == [0, 1, 2, 1]
+
+
 def test_the_cache_is_refused_for_an_added_token_the_normalizer_can_form():
     tokenizer = _bpe_tokenizer()
     tokenizer.backend_tokenizer.add_tokens([AddedToken("é!", normalized=True)])
