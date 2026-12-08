@@ -38,7 +38,7 @@ row has none). One measured point:
 
 - whole sample: 3,510,697.5 to 11,578,704.4
 
-Measured with the reference kit on Modal. Other kit runs on this row gave 2.840 (a node with one H100), 2.441 and 3.124 (CPU-only nodes), all for commits before the head's last one, which this row does not reach. Only Qwen3's tokenizer takes the chunk cache. The five other pinned tokenizers passed the kit's checks on their two CPU rows with gains from 1.37 to 1.81. The first version of this submission gave 1.286 and 1.318 on the two Qwen3 rows. The data-processing category is on the branch opt-hf-data-processing.
+Measured with the reference kit on Modal. Other kit runs on this row gave 2.840 (a node with one H100), 2.441 and 3.124 (CPU-only nodes), all for commits before the last code commit, which adds two refusals that this row does not trigger. Only Qwen3's tokenizer takes the chunk cache. The five other pinned tokenizers passed the kit's checks on their two CPU rows with gains from 1.37 to 1.81. The first version of this submission gave 1.286 and 1.318 on the two Qwen3 rows. The data-processing category is on the branch opt-hf-data-processing.
 
 ## How to reproduce
 
@@ -46,7 +46,7 @@ Measured with the reference kit on Modal. Other kit runs on this row gave 2.840 
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
 ```
 
-It needs no GPU work; it was measured on a node with one H100 and takes about 3 minutes from an empty scratch root, the
+It needs no GPU work; it was measured on a node with one H100 and takes at most about 3 minutes (160 s measured for the first version on a CPU-only node) from an empty scratch root, the
 tokenizer download and the sample fetch included.
 
 ## What it builds on
