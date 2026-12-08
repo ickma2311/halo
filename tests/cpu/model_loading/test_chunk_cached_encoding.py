@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""The chunk cache before the offset-free encoder: the ids of the HF call on every text, cold and warm, and no cache
-for a tokenizer whose split is not the known one."""
+"""The chunk cache before the offset-free encoder: the ids of the HF call on every text, cold and warm, as arrays that
+a dataset writer types as it types lists, and no cache for a tokenizer whose split is not the known one."""
 
 import itertools
 import random
 import re
+from collections.abc import Callable
 
+import numpy as np
 import pytest
+from datasets import Dataset
 from multiprocess.reduction import ForkingPickler
 from tokenizers import AddedToken, Regex, Tokenizer, normalizers, pre_tokenizers
 from tokenizers.models import BPE
@@ -81,9 +84,20 @@ def _backend_ids(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[l
     return [encoding.ids for encoding in tokenizer.backend_tokenizer.encode_batch(texts, add_special_tokens=False)]
 
 
-def test_chunk_cached_ids_match_the_hf_call_cold_and_warm(tokenizer):
+def _as_list(ids: np.ndarray) -> list[int]:
+    assert isinstance(ids, np.ndarray) and ids.dtype == np.int64 and ids.ndim == 1
+    return ids.tolist()
+
+
+def _cached_ids(tokenizer: PreTrainedTokenizerFast) -> Callable[[str], list[int]]:
+    """The chunk-cached encoder of ``tokenizer``, its int64 array as a list for a comparison with the HF call."""
     encode = build_chunk_cached_encoder(tokenizer)
     assert encode is not None
+    return lambda text: _as_list(encode(text))
+
+
+def test_chunk_cached_ids_match_the_hf_call_cold_and_warm(tokenizer):
+    encode = _cached_ids(tokenizer)
     texts = [*_TEXTS, *_random_texts(3000)]
     expected = [_hf_ids(tokenizer, text) for text in texts]
     assert [encode(text) for text in texts] == expected
@@ -100,7 +114,7 @@ def test_the_test_tokenizer_merges_inside_pieces(tokenizer):
 def test_every_cut_holds_next_to_every_bmp_character(tokenizer):
     """Each cut rule with every character on the side that the rule leaves open: a character the expressions take
     for the wrong class would part a piece of the split."""
-    encode = build_chunk_cached_encoder(tokenizer)
+    encode = _cached_ids(tokenizer)
     characters = [chr(code) for code in range(0x10000) if not 0xD800 <= code <= 0xDFFF]
     for template in ("a{} b", "  {}  b", "a.\n{}b", "a \r\n{}'s", "7{}b", "x{}b", " {}7", "a{}\n\nb", "'{} 's"):
         texts = [template.format(character) for character in characters]
@@ -111,7 +125,7 @@ def test_every_cut_holds_next_to_every_bmp_character(tokenizer):
 
 
 def test_a_text_with_an_added_token_takes_the_whole_text_encoder(tokenizer, monkeypatch):
-    encode = build_chunk_cached_encoder(tokenizer)
+    encode = _cached_ids(tokenizer)
     whole_texts = []
     plain = tb.offset_free_input_ids
     monkeypatch.setattr(tb, "offset_free_input_ids", lambda tok, text: whole_texts.append(text) or plain(tok, text))
@@ -154,7 +168,7 @@ def test_the_cache_is_refused_when_a_probe_diverges(monkeypatch, tokenizer):
 
 def test_a_full_cache_is_emptied_and_the_ids_stay(monkeypatch, tokenizer):
     monkeypatch.setattr(tb, "_MAX_CACHED_CHUNKS", 50)
-    encode = build_chunk_cached_encoder(tokenizer)
+    encode = _cached_ids(tokenizer)
     texts = _random_texts(400, seed=2)
     assert [encode(text) for text in texts] == [_hf_ids(tokenizer, text) for text in texts]
 
@@ -162,7 +176,7 @@ def test_a_full_cache_is_emptied_and_the_ids_stay(monkeypatch, tokenizer):
 def test_text_without_repeats_steps_around_the_cache_and_comes_back(monkeypatch, tokenizer):
     monkeypatch.setattr(tb, "_CACHE_WINDOW_CHARS", 2000)
     monkeypatch.setattr(tb, "_FIRST_BYPASS_CHARS", 3000)
-    encode = build_chunk_cached_encoder(tokenizer)
+    encode = _cached_ids(tokenizer)
     whole_texts = []
     plain = tb.offset_free_input_ids
     monkeypatch.setattr(tb, "offset_free_input_ids", lambda tok, text: whole_texts.append(text) or plain(tok, text))
@@ -182,23 +196,43 @@ def test_text_without_repeats_steps_around_the_cache_and_comes_back(monkeypatch,
 def test_a_pickled_encoder_gives_the_same_ids(tokenizer):
     encode = build_chunk_cached_encoder(tokenizer)
     copy = ForkingPickler.loads(ForkingPickler.dumps(encode))
-    for text in _TEXTS:
-        assert copy(text) == encode(text) == _hf_ids(tokenizer, text)
+    for text in (*_TEXTS, ""):
+        assert _as_list(copy(text)) == _as_list(encode(text)) == _hf_ids(tokenizer, text)
+
+
+def _row_processors(monkeypatch, tokenizer, **knobs):
+    """The text row processor of ``tokenizer`` behind the chunk cache, and the one without the cache."""
+    cached = build_text_row_processor(tokenizer, **knobs)
+    monkeypatch.setattr(text_rows, "build_chunk_cached_encoder", lambda tokenizer: None)
+    return cached, build_text_row_processor(tokenizer, **knobs)
 
 
 @pytest.mark.parametrize("truncate", [True, False])
-def test_text_rows_are_the_same_with_and_without_the_cache(monkeypatch, tokenizer, truncate):
+@pytest.mark.parametrize("append_eos", [True, False])
+def test_text_rows_are_the_same_with_and_without_the_cache(monkeypatch, tokenizer, truncate, append_eos):
     rows = [{"text": text} for text in (*_TEXTS, "", "the fox " * 9, *_random_texts(200, seed=4))]
-    cached = build_text_row_processor(tokenizer, max_length=12, truncate=truncate)
-    monkeypatch.setattr(text_rows, "build_chunk_cached_encoder", lambda tokenizer: None)
-    plain = build_text_row_processor(tokenizer, max_length=12, truncate=truncate)
-    assert [cached(row) for row in rows] == [plain(row) for row in rows]
+    cached, plain = _row_processors(monkeypatch, tokenizer, max_length=12, truncate=truncate, append_eos=append_eos)
+    for row in rows:
+        assert {column: _as_list(ids) for column, ids in cached(row).items()} == plain(row), row
+
+
+@pytest.mark.parametrize("texts", [("", "", "", "a b", "the fox " * 9, ""), ("a b", "", "7 dogs.\n", "")])
+def test_a_dataset_map_writes_the_same_table_with_and_without_the_cache(monkeypatch, tokenizer, texts):
+    """Array rows through the writer ``datasets`` gives a map: the column types and the values of list rows, also
+    where the first writer batch holds only rejection rows."""
+    cached, plain = _row_processors(monkeypatch, tokenizer, max_length=12)
+    source = Dataset.from_dict({"text": [*texts, *_random_texts(50, seed=6)]})
+    tables = [
+        source.map(rows, remove_columns=["text"], writer_batch_size=3, load_from_cache_file=False).data.table
+        for rows in (cached, plain)
+    ]
+    assert tables[0].schema.equals(tables[1].schema)
+    assert tables[0].combine_chunks().equals(tables[1].combine_chunks())
 
 
 def test_qwen3_takes_the_cache_and_keeps_its_ids():
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-    encode = build_chunk_cached_encoder(tokenizer)
-    assert encode is not None
+    encode = _cached_ids(tokenizer)
     texts = [*_TEXTS, "<|im_start|>user\nhi<|im_end|>\n", *_random_texts(2000, seed=5)]
     for _ in range(2):
         assert [encode(text) for text in texts] == [_hf_ids(tokenizer, text) for text in texts]

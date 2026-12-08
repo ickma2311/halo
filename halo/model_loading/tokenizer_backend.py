@@ -5,13 +5,13 @@ it through a cache of text chunks where the tokenizer's split pattern is one who
 
 from __future__ import annotations
 
-import itertools
 import json
 import logging
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+import numpy as np
 from tokenizers import models
 
 if TYPE_CHECKING:
@@ -225,16 +225,18 @@ def _has_known_split(tokenizer: PreTrainedTokenizer) -> bool:
     )
 
 
-def _chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], list[int]]:
-    """:func:`offset_free_input_ids` for a tokenizer :func:`_has_known_split` accepts, through a cache from a chunk
-    of text to its ids: a corpus repeats its words, and the Rust encoder spends most of its time finding them. A
-    text that holds an added token's content takes the encoder whole: an added token is matched before the split."""
+def _chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], np.ndarray]:
+    """:func:`offset_free_input_ids`, as an int64 array, for a tokenizer :func:`_has_known_split` accepts, through a
+    cache from a chunk of text to its ids: a corpus repeats its words, and the Rust encoder spends most of its time
+    finding them. The cache holds each chunk's ids as the array's bytes, so a text's array is one join of its chunks
+    and a dataset writer reads it without a Python integer for each id. A text that holds an added token's content
+    takes the encoder whole: an added token is matched before the split."""
     added = [token.content for token in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()]
     added = [content for content in added if content]
     added_starts = sorted({content[0] for content in added})
     split_chunks, split_pieces = _CHUNKS.findall, _PIECES.findall
-    chunk_ids: dict[str, tuple[int, ...]] = {}
-    piece_ids: dict[str, tuple[int, ...]] = {}
+    chunk_ids: dict[str, bytes] = {}
+    piece_ids: dict[str, bytes] = {}
     cached_chars = window_chars = window_new_pieces = bypass_chars = 0
     next_bypass_chars = _FIRST_BYPASS_CHARS
 
@@ -246,22 +248,18 @@ def _chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], lis
         if new_pieces:
             window_new_pieces += len(new_pieces)
             for piece, encoding in zip(new_pieces, _offset_free_encodings(tokenizer, new_pieces), strict=True):
-                piece_ids[piece] = tuple(encoding.ids)
+                piece_ids[piece] = np.array(encoding.ids, dtype=np.int64).tobytes()
         ids_of_piece = piece_ids.__getitem__
         for chunk, pieces in pieces_by_chunk:
-            chunk_ids[chunk] = (
-                ids_of_piece(pieces[0])
-                if len(pieces) == 1
-                else tuple(itertools.chain.from_iterable(map(ids_of_piece, pieces)))
-            )
+            chunk_ids[chunk] = ids_of_piece(pieces[0]) if len(pieces) == 1 else b"".join(map(ids_of_piece, pieces))
 
-    def encode(text: str) -> list[int]:
+    def encode(text: str) -> np.ndarray:
         nonlocal cached_chars, window_chars, window_new_pieces, bypass_chars, next_bypass_chars
         if bypass_chars > 0:
             bypass_chars -= len(text)
-            return offset_free_input_ids(tokenizer, text)
+            return np.array(offset_free_input_ids(tokenizer, text), dtype=np.int64)
         if any(start in text for start in added_starts) and any(content in text for content in added):
-            return offset_free_input_ids(tokenizer, text)
+            return np.array(offset_free_input_ids(tokenizer, text), dtype=np.int64)
         chunks = split_chunks(text)
         unseen = set(chunks).difference(chunk_ids)
         if unseen:
@@ -279,22 +277,24 @@ def _chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], lis
             else:
                 next_bypass_chars = _FIRST_BYPASS_CHARS
             window_chars = window_new_pieces = 0
-        return list(itertools.chain.from_iterable(map(chunk_ids.__getitem__, chunks)))
+        return np.frombuffer(b"".join(map(chunk_ids.__getitem__, chunks)), dtype=np.int64)
 
     return encode
 
 
-def build_chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], list[int]] | None:
+def build_chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], np.ndarray] | None:
     """A function of one raw text giving ``tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]``
-    through a chunk cache, or ``None`` where that is not shown: the offset-free encoder must stand in for the HF
-    call, the split must be the known one, and a first and a second pass over the probe set and the cut probes must
-    both give the HF call's ids. The returned function starts with an empty cache, which a map worker fills."""
+    as an int64 array through a chunk cache, or ``None`` where that is not shown: the offset-free encoder must stand
+    in for the HF call, the split must be the known one, and a first and a second pass over the probe set and the
+    cut probes must both give the HF call's ids. The returned function starts with an empty cache, which a map
+    worker fills."""
     if not supports_offset_free_encoding(tokenizer) or not _has_known_split(tokenizer):
         return None
     probe_encoder = _chunk_cached_encoder(tokenizer)
     for _ in range(2):
         for text in (*_equivalence_probes(tokenizer), *_CUT_PROBE_TEXTS):
-            if probe_encoder(text) != tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]:
+            hf_ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+            if probe_encoder(text).tolist() != hf_ids:
                 return None
     return _chunk_cached_encoder(tokenizer)
 

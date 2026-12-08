@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -171,7 +172,8 @@ def build_text_row_processor(
     rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
     keeps it, ``bfd`` drops it). The ids come from the offset-free encoder where it matches the HF call: a row keeps
     only ids, so the character offsets and the other fields of an HF encoding are work that it never reads. Where
-    the tokenizer's split is a known one, a chunk cache stands before that encoder."""
+    the tokenizer's split is a known one, a chunk cache stands before that encoder and each column is an int64
+    array, which a dataset writer types as it types a list of Python integers and reads many times faster."""
     eos_id = tokenizer.eos_token_id
     offset_free = supports_offset_free_encoding(tokenizer)
     chunk_cached = build_chunk_cached_encoder(tokenizer) if offset_free else None
@@ -185,19 +187,24 @@ def build_text_row_processor(
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         text = row.get(text_field)
         if not isinstance(text, str) or not text:
-            return build_rejection_row()
+            if chunk_cached is None:
+                return build_rejection_row()
+            # One writer batch holds arrays or lists, not both.
+            return {key: np.array(values, dtype=np.int64) for key, values in build_rejection_row().items()}
+        add_eos = append_eos and eos_id is not None
+        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+        cap = (max_length - 1 if add_eos else max_length) if truncate else None
         if chunk_cached is not None:
-            ids = chunk_cached(text)
-        elif offset_free:
+            ids = chunk_cached(text)[:cap]
+            if add_eos:
+                ids = np.concatenate((ids, np.array([eos_id], dtype=np.int64)))
+            return {"input_ids": ids, "attention_mask": np.ones(len(ids), dtype=np.int64)}
+        if offset_free:
             ids = offset_free_input_ids(tokenizer, text)
         else:
             ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
+        if cap is not None and len(ids) > cap:
+            ids = ids[:cap]
         if add_eos:
             ids = ids + [eos_id]
         return {"input_ids": ids, "attention_mask": [1] * len(ids)}
