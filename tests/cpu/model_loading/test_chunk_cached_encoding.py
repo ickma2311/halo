@@ -236,3 +236,7 @@ def test_qwen3_takes_the_cache_and_keeps_its_ids():
     texts = [*_TEXTS, "<|im_start|>user\nhi<|im_end|>\n", *_random_texts(2000, seed=5)]
     for _ in range(2):
         assert [encode(text) for text in texts] == [_hf_ids(tokenizer, text) for text in texts]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

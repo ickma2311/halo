@@ -3,13 +3,14 @@ rebuilds the callable a pool task would carry."""
 
 import pickle
 
+import pytest
 from multiprocess.reduction import ForkingPickler
 from tokenizers import Tokenizer, pre_tokenizers
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import coordinated_map
-from halo.data.pipeline.coordinated_map import _MapCallablePickler, _PickledOnceCallable
+from halo.data.pipeline.coordinated_map import _PickledOnceCallable
 
 _TEXT = "a b c b a"
 
@@ -28,6 +29,11 @@ def _row_function(tokenizer):
         return {"input_ids": encode(row["text"]), "unk": tokenizer.unk_token_id}
 
     return process_row
+
+
+def _payload(fn) -> bytes:
+    """The bytes a pool task carries for ``fn``."""
+    return _PickledOnceCallable(fn, None, "key").__reduce__()[1][0]
 
 
 def _closure(fn) -> dict:
@@ -72,7 +78,7 @@ def test_tokenizer_the_c_pickler_refuses_stays_with_the_pool_pickler():
     tokenizer = _tokenizer()
     tokenizer.held_by_value = lambda text: text.upper()
     process_row = _row_function(tokenizer)
-    copy = ForkingPickler.loads(bytes(_MapCallablePickler.dumps(process_row)))
+    copy = ForkingPickler.loads(_payload(process_row))
     assert copy({"text": _TEXT}) == process_row({"text": _TEXT})
     assert _closure(copy)["tokenizer"].held_by_value("a") == "A"
 
@@ -81,4 +87,8 @@ def test_callable_without_a_tokenizer_keeps_the_pool_bytes():
     def add(row, offset=3):
         return {"value": row["value"] + offset}
 
-    assert bytes(_MapCallablePickler.dumps(add)) == bytes(ForkingPickler.dumps(add))
+    assert _payload(add) == bytes(ForkingPickler.dumps(add))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
