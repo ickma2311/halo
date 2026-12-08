@@ -64,3 +64,7 @@ def test_text_rows_are_the_same_on_either_encoder(monkeypatch, truncate):
     monkeypatch.setattr(text_rows, "supports_offset_free_encoding", lambda tokenizer: False)
     plain = build_text_row_processor(tokenizer, max_length=6, truncate=truncate)
     assert [fast(row) for row in rows] == [plain(row) for row in rows]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

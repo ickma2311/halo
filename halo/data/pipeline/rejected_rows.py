@@ -88,13 +88,23 @@ def _has_values(lists: pa.Array) -> np.ndarray:
 
 
 def _has_nonzero_or_is_null(lists: pa.Array) -> np.ndarray:
-    """Per row of an integer list array: null, or holding a non-zero value. A null value counts as zero."""
+    """Per row of an integer list array: null, or holding a non-zero value. A null value counts as zero. Values
+    without a null, which is what a tokenizing map writes, are OR-ed row by row in their own buffer: one pass at the
+    values' width, where a running count would write eight bytes for each value."""
     offsets = lists.offsets.to_numpy()
     values = lists.values.slice(offsets[0], offsets[-1] - offsets[0])
-    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
-    seen = np.concatenate(([0], np.cumsum(nonzero, dtype=np.int64)))
     starts = offsets - offsets[0]
-    return (seen[starts[1:]] > seen[starts[:-1]]) | lists.is_null().to_numpy(zero_copy_only=False)
+    is_null = lists.is_null().to_numpy(zero_copy_only=False)
+    if values.null_count:
+        nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
+        seen = np.concatenate(([0], np.cumsum(nonzero, dtype=np.int64)))
+        return (seen[starts[1:]] > seen[starts[:-1]]) | is_null
+    # Only rows that hold values start a segment: an empty row would take its neighbour's first value.
+    held = np.flatnonzero(starts[1:] > starts[:-1])
+    has_nonzero = np.zeros(len(lists), dtype=bool)
+    if len(held):
+        has_nonzero[held] = np.bitwise_or.reduceat(values.to_numpy(), starts[held]) != 0
+    return has_nonzero | is_null
 
 
 def valid_example_mask(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:

@@ -3,6 +3,8 @@
 ``list<null>``, which raises ``TypeError`` against real ``list<int64>`` shards. :func:`build_rejection_row` and
 :func:`blank_conversation` carry real types; the VLM map pins its schema via ``features=``."""
 
+import random
+
 import pyarrow as pa
 import pytest
 from datasets import Dataset, Features, List, Value
@@ -136,6 +138,30 @@ def test_valid_example_mask_matches_the_row_predicate(list_type):
         assert valid_example_mask(batch) == [is_valid_example(row) for row in batch.to_pylist()]
     unmasked = table.drop_columns("attention_mask")
     assert valid_example_mask(unmasked) == [is_valid_example(row) for row in unmasked.to_pylist()]
+
+
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+@pytest.mark.parametrize("value_type", [pa.int8(), pa.uint8(), pa.int32(), pa.int64()])
+def test_valid_example_mask_matches_the_row_predicate_without_null_values(list_type, value_type):
+    """Masks as a tokenizing map writes them, no null among the values: empty rows, null rows and all-zero rows
+    between kept rows, at the start and at the end, on whole and sliced tables."""
+    rng = random.Random(0)
+    low = 0 if pa.types.is_unsigned_integer(value_type) else -1
+    for _ in range(200):
+        masks = [
+            rng.choice(
+                [None, [], [0] * rng.randint(1, 4), [rng.choice([0, 0, 1, low]) for _ in range(rng.randint(1, 5))]]
+            )
+            for _ in range(rng.randint(0, 12))
+        ]
+        table = pa.table(
+            {
+                "input_ids": pa.array([[7]] * len(masks), type=list_type(pa.int32())),
+                "attention_mask": pa.array(masks, type=list_type(value_type)),
+            }
+        )
+        for batch in (table, table.slice(1), table.slice(2, 5), table.slice(0, max(len(masks) - 1, 0))):
+            assert valid_example_mask(batch) == [is_valid_example(row) for row in batch.to_pylist()], masks
 
 
 def test_coordinated_filter_rejected_drops_empty_input_ids_under_any_format():
