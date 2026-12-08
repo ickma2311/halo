@@ -38,7 +38,7 @@ row has none). One measured point:
 
 - whole sample: 3,089.7 to 7,627.8
 
-Measured with the reference kit on Modal. Other kit runs on this row gave 2.189 (a node with one H100, where the untouched load stage took 5 to 6 s of each launch against 2.3 s here), 2.742 and 2.400 (CPU-only nodes), all for commits before the head's last one, which this row does not reach. Only Qwen3's tokenizer takes the chunk cache. The five other pinned tokenizers passed the kit's checks on their two CPU rows with gains from 1.37 to 1.81. The first version of this submission gave 1.286 and 1.318 on the two Qwen3 rows. The tokenization category is on the branch opt-hf-tokenization.
+Measured with the reference kit on Modal. Other kit runs on this row gave 2.189 (a node with one H100, where the untouched load stage took 5.0 s and 5.9 s on average against 2.3 s here), 2.742 and 2.400 (CPU-only nodes), all for commits before the last code commit, which adds two refusals that this row does not trigger. Only Qwen3's tokenizer takes the chunk cache. The five other pinned tokenizers passed the kit's checks on their two CPU rows with gains from 1.37 to 1.81. The first version of this submission gave 1.286 and 1.318 on the two Qwen3 rows. The tokenization category is on the branch opt-hf-tokenization.
 
 ## How to reproduce
 
