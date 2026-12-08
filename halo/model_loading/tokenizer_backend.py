@@ -1,11 +1,18 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
 encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. Raw text
-under ``hf`` takes the Rust tokenizer's offset-free encoder where the same probe set shows identical ids."""
+under ``hf`` takes the Rust tokenizer's offset-free encoder where the same probe set shows identical ids, and reaches
+it through a cache of text chunks where the tokenizer's split pattern is one whose safe cuts are known."""
 
 from __future__ import annotations
 
+import itertools
+import json
 import logging
+import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
+
+from tokenizers import models
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -118,9 +125,9 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                     )
 
 
-def offset_free_input_ids(tokenizer: PreTrainedTokenizer, text: str) -> list[int]:
-    """``tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]`` from the Rust tokenizer's batch
-    encoder that tracks no character offsets, after the setup the HF call makes before it encodes."""
+def _offset_free_encodings(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[Any]:
+    """``texts`` through the Rust tokenizer's batch encoder that tracks no character offsets, after the setup the HF
+    call makes before it encodes."""
     backend = tokenizer.backend_tokenizer
     if backend.truncation is not None:
         backend.no_truncation()
@@ -128,7 +135,12 @@ def offset_free_input_ids(tokenizer: PreTrainedTokenizer, text: str) -> list[int
         backend.no_padding()
     if backend.encode_special_tokens != tokenizer.split_special_tokens:
         backend.encode_special_tokens = tokenizer.split_special_tokens
-    return backend.encode_batch_fast([text], add_special_tokens=False)[0].ids
+    return backend.encode_batch_fast(texts, add_special_tokens=False)
+
+
+def offset_free_input_ids(tokenizer: PreTrainedTokenizer, text: str) -> list[int]:
+    """``tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]`` from the offset-free encoder."""
+    return _offset_free_encodings(tokenizer, [text])[0].ids
 
 
 def supports_offset_free_encoding(tokenizer: PreTrainedTokenizer) -> bool:
@@ -144,6 +156,147 @@ def supports_offset_free_encoding(tokenizer: PreTrainedTokenizer) -> bool:
         == tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
         for text in _equivalence_probes(tokenizer)
     )
+
+
+# The split of Qwen's byte-level BPE tokenizers: the cl100k pattern with one digit per piece. The Rust tokenizer cuts
+# normalized text into this pattern's matches and encodes each piece on its own.
+_ONE_DIGIT_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+# Cuts of raw text under _ONE_DIGIT_SPLIT. A cut is safe where no match of the pattern can hold the character on each
+# side of it and no match left of it reads past it, so the text's ids are the ids of the two sides, one after the
+# other. The pattern has no look-behind, and its one look-ahead follows a whitespace match. Python's ``\s`` holds
+# every character the pattern's ``\s`` holds, so a character these expressions take for non-whitespace is one for the
+# pattern too. Chunks cut at two places:
+#   - a non-whitespace character, then U+0020: a letter run, a digit and a punctuation run each end before a space,
+#     and the line breaks that can trail a punctuation run are not spaces;
+#   - CR or LF, then a non-whitespace character: a whitespace run that ends in a line break is taken whole, up to
+#     that line break, by the punctuation run before it or by ``\s*[\r\n]+``, and a line break never opens a word.
+_CHUNKS = re.compile(r"\s*\S+(?:[^\S ]\s*(?<![\r\n])\S+)*(?:[^\S ]\s*)?|\s+\Z")
+# A chunk the cache has not seen is cut further into pieces, at three more places, all between ASCII characters:
+#   - a letter, then a digit or a punctuation character: a word and a contraction hold letters only past their start;
+#   - a digit, then any character: a digit is a piece of its own;
+#   - a punctuation character, then a digit: a punctuation run stops at a digit.
+# Leading whitespace stays with the piece it precedes.
+_PIECES = re.compile(
+    r"\s*(?:[A-Za-z]+(?![A-Za-z])(?=[!-@\[-`{-~]|\Z)|[0-9]|[!-/:-@\[-`{-~]+(?=[0-9])"
+    r"|.+?(?:(?<=[A-Za-z])(?=[!-@\[-`{-~])|(?<=[0-9])|(?<=[!-/:-@\[-`{-~])(?=[0-9])|\Z))",
+    re.DOTALL,
+)
+# Texts that put each cut next to what could cross it, for the start-up comparison with the HF call.
+_CUT_PROBE_TEXTS = (
+    "It's 9:30am, isn't it? we'll pay $1,250.75 (USD) for x2 or 3x... 'quoted' don'ts & can't's",
+    "line one.\nline two!\r\n\r\n  indented\tcolumn \n\n\ttab 'n' space  \n trailing   ",
+    "naïve café’s “quote” — 12º 3.5×10⁶ x₂ ½ １２３ ＡＢＣ nbsp　wide sep é ǆ's ſ't K'd",
+    "a\x0bb\x0cc\x1cd\x85e ​ zero﻿width <not|a|token> <|almost|> </s",
+)
+
+# Past either, the cache is emptied: a corpus of ever-new chunks must not grow it without bound.
+_MAX_CACHED_CHUNKS = 1 << 19
+_MAX_CACHED_CHARS = 1 << 24
+# A new piece costs a call into the Rust encoder, several times the encode of its few characters inside a document.
+# A window that meets a new piece more often than this encodes whole documents for a while, twice as long each time
+# in a row: text with no repeated words would otherwise encode slower through the cache than without it.
+_CACHE_WINDOW_CHARS = 1 << 20
+_MIN_CHARS_PER_NEW_PIECE = 24
+_FIRST_BYPASS_CHARS = 1 << 22
+_MAX_BYPASS_CHARS = 1 << 28
+
+
+def _has_known_split(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether the Rust tokenizer encodes text as :data:`_ONE_DIGIT_SPLIT`'s pieces, each on its own: no normalizer
+    but NFC, which composes across none of the cuts, that split, a byte-level step that adds no space and splits
+    nothing, and BPE without dropout. An added token the normalizer could bring into being is refused."""
+    backend = tokenizer.backend_tokenizer
+    if backend.normalizer is not None and json.loads(backend.normalizer.__getstate__()) != {"type": "NFC"}:
+        return False
+    if backend.pre_tokenizer is None or not isinstance(backend.model, models.BPE) or backend.model.dropout:
+        return False
+    split = json.loads(backend.pre_tokenizer.__getstate__())
+    steps = split.get("pretokenizers") if split.get("type") == "Sequence" else None
+    if not isinstance(steps, list) or len(steps) != 2:
+        return False
+    byte_level = {key: value for key, value in steps[1].items() if key != "trim_offsets"}
+    return (
+        steps[0] == {"type": "Split", "pattern": {"Regex": _ONE_DIGIT_SPLIT}, "behavior": "Isolated", "invert": False}
+        and byte_level == {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}
+        and (backend.normalizer is None or not any(t.normalized for t in backend.get_added_tokens_decoder().values()))
+    )
+
+
+def _chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], list[int]]:
+    """:func:`offset_free_input_ids` for a tokenizer :func:`_has_known_split` accepts, through a cache from a chunk
+    of text to its ids: a corpus repeats its words, and the Rust encoder spends most of its time finding them. A
+    text that holds an added token's content takes the encoder whole: an added token is matched before the split."""
+    added = [token.content for token in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()]
+    added = [content for content in added if content]
+    added_starts = sorted({content[0] for content in added})
+    split_chunks, split_pieces = _CHUNKS.findall, _PIECES.findall
+    chunk_ids: dict[str, tuple[int, ...]] = {}
+    piece_ids: dict[str, tuple[int, ...]] = {}
+    cached_chars = window_chars = window_new_pieces = bypass_chars = 0
+    next_bypass_chars = _FIRST_BYPASS_CHARS
+
+    def learn(unseen: set[str]) -> None:
+        nonlocal cached_chars, window_new_pieces
+        cached_chars += sum(map(len, unseen))
+        pieces_by_chunk = [(chunk, split_pieces(chunk)) for chunk in unseen]
+        new_pieces = list({piece for _, pieces in pieces_by_chunk for piece in pieces}.difference(piece_ids))
+        if new_pieces:
+            window_new_pieces += len(new_pieces)
+            for piece, encoding in zip(new_pieces, _offset_free_encodings(tokenizer, new_pieces), strict=True):
+                piece_ids[piece] = tuple(encoding.ids)
+        ids_of_piece = piece_ids.__getitem__
+        for chunk, pieces in pieces_by_chunk:
+            chunk_ids[chunk] = (
+                ids_of_piece(pieces[0])
+                if len(pieces) == 1
+                else tuple(itertools.chain.from_iterable(map(ids_of_piece, pieces)))
+            )
+
+    def encode(text: str) -> list[int]:
+        nonlocal cached_chars, window_chars, window_new_pieces, bypass_chars, next_bypass_chars
+        if bypass_chars > 0:
+            bypass_chars -= len(text)
+            return offset_free_input_ids(tokenizer, text)
+        if any(start in text for start in added_starts) and any(content in text for content in added):
+            return offset_free_input_ids(tokenizer, text)
+        chunks = split_chunks(text)
+        unseen = set(chunks).difference(chunk_ids)
+        if unseen:
+            if len(chunk_ids) + len(unseen) > _MAX_CACHED_CHUNKS or cached_chars > _MAX_CACHED_CHARS:
+                chunk_ids.clear()
+                piece_ids.clear()
+                cached_chars = 0
+                unseen = set(chunks)
+            learn(unseen)
+        window_chars += len(text)
+        if window_chars >= _CACHE_WINDOW_CHARS:
+            if window_new_pieces * _MIN_CHARS_PER_NEW_PIECE > window_chars:
+                bypass_chars = next_bypass_chars
+                next_bypass_chars = min(next_bypass_chars * 2, _MAX_BYPASS_CHARS)
+            else:
+                next_bypass_chars = _FIRST_BYPASS_CHARS
+            window_chars = window_new_pieces = 0
+        return list(itertools.chain.from_iterable(map(chunk_ids.__getitem__, chunks)))
+
+    return encode
+
+
+def build_chunk_cached_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[str], list[int]] | None:
+    """A function of one raw text giving ``tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]``
+    through a chunk cache, or ``None`` where that is not shown: the offset-free encoder must stand in for the HF
+    call, the split must be the known one, and a first and a second pass over the probe set and the cut probes must
+    both give the HF call's ids. The returned function starts with an empty cache, which a map worker fills."""
+    if not supports_offset_free_encoding(tokenizer) or not _has_known_split(tokenizer):
+        return None
+    probe_encoder = _chunk_cached_encoder(tokenizer)
+    for _ in range(2):
+        for text in (*_equivalence_probes(tokenizer), *_CUT_PROBE_TEXTS):
+            if probe_encoder(text) != tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]:
+                return None
+    return _chunk_cached_encoder(tokenizer)
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:

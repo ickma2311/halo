@@ -20,7 +20,11 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
-from halo.model_loading.tokenizer_backend import offset_free_input_ids, supports_offset_free_encoding
+from halo.model_loading.tokenizer_backend import (
+    build_chunk_cached_encoder,
+    offset_free_input_ids,
+    supports_offset_free_encoding,
+)
 from halo.models.introspection.context_window import is_bounded_length
 
 logger = logging.getLogger(__name__)
@@ -166,19 +170,25 @@ def build_text_row_processor(
     """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
     rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
     keeps it, ``bfd`` drops it). The ids come from the offset-free encoder where it matches the HF call: a row keeps
-    only ids, so the character offsets and the other fields of an HF encoding are work that it never reads."""
+    only ids, so the character offsets and the other fields of an HF encoding are work that it never reads. Where
+    the tokenizer's split is a known one, a chunk cache stands before that encoder."""
     eos_id = tokenizer.eos_token_id
     offset_free = supports_offset_free_encoding(tokenizer)
+    chunk_cached = build_chunk_cached_encoder(tokenizer) if offset_free else None
     if offset_free:
         logger.info(
-            "Encoding raw text with the offset-free encoder (ids verified against %s).", tokenizer.name_or_path
+            "Encoding raw text with the offset-free encoder%s (ids verified against %s).",
+            " behind a chunk cache" if chunk_cached is not None else "",
+            tokenizer.name_or_path,
         )
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         text = row.get(text_field)
         if not isinstance(text, str) or not text:
             return build_rejection_row()
-        if offset_free:
+        if chunk_cached is not None:
+            ids = chunk_cached(text)
+        elif offset_free:
             ids = offset_free_input_ids(tokenizer, text)
         else:
             ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
